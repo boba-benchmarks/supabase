@@ -1,8 +1,20 @@
+# Benchmark copy of supabase/supabase's studio-e2e-test.yml at 0b3fa1e9d511c814c6a4b5f6e27f9ef25092eeff.
+# Only the E2E tests job is kept. The runner and the test step change, the two
+# shards become one Boba job, and three steps that cannot run in a fork are
+# dropped: dorny/paths-filter (a manual run has no diff to filter, so every
+# step runs as it does on a push that touches Studio) and the AWS role and ECR
+# login (they need the PROD_AWS_ROLE secret; their own CI skips both for pull
+# requests from forks). OPENAI_API_KEY is empty here, so assistant.spec.ts
+# skips its one test, as it does on their fork pull requests.
 name: Selfhosted Studio E2E Tests
+
 on:
-  push:
-    branches: [master]
-  pull_request:
+  workflow_dispatch:
+    inputs:
+      turbo:
+        description: Run on Boba Turbo (true) or Standard (false)
+        type: boolean
+        default: false
 
 # Cancel old builds on new commit for same workflow + branch/PR
 concurrency:
@@ -13,14 +25,7 @@ jobs:
   test:
     name: 'E2E tests'
     timeout-minutes: 60
-    runs-on: blacksmith-8vcpu-ubuntu-2404
-    strategy:
-      fail-fast: false
-      matrix:
-        shardIndex: [1, 2]
-        shardTotal: [2]
-    outputs:
-      tests_ran: ${{ steps.filter.outputs.studio == 'true' }}
+    runs-on: coldtea-boba
 
     permissions:
       contents: read
@@ -36,63 +41,32 @@ jobs:
           # local git; without enough history it falls back to a git fetch that
           # fails unauthenticated (persist-credentials is false).
           fetch-depth: 50
-      - uses: dorny/paths-filter@de90cc6fb38fc0963ad72b210f1f284cd68cea36 # v3.0.2
-        id: filter
-        with:
-          filters: |
-            studio:
-              - 'packages/pg-meta/**'
-              - 'packages/ui/**'
-              - 'packages/ui-patterns/**'
-              - 'apps/studio/**'
-              - 'apps/ui-library/**'
-              - 'apps/design-system/**'
-              - 'e2e/studio/**'
-              - 'pnpm-lock.yaml'
-              - '.github/workflows/studio-e2e-test.yml'
 
       # NOTE: Ports in e2e/studio/supabase/config.toml overlap the ephemeral range.
       # Reserve them before dependency installs and image pulls.
       - name: Reserve Supabase local ports from the ephemeral range
-        if: steps.filter.outputs.studio == 'true'
         run: current=$(cat /proc/sys/net/ipv4/ip_local_reserved_ports); sudo sysctl -w net.ipv4.ip_local_reserved_ports="${current:+$current,}54320-54329"
 
       - uses: pnpm/action-setup@0ebf47130e4866e96fce0953f49152a61190b271 # v6.0.9
-        if: steps.filter.outputs.studio == 'true'
         name: Install pnpm
         with:
           run_install: false
 
       - name: Use Node.js
-        if: steps.filter.outputs.studio == 'true'
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version-file: '.nvmrc'
           cache: 'pnpm'
 
       - name: Install dependencies
-        if: steps.filter.outputs.studio == 'true'
         run: pnpm install --frozen-lockfile
 
       # Chromium install, `supabase start` and the Studio build don't depend on
       # each other, so run them side by side and wait before the tests.
       - name: Install Playwright Browsers
-        if: steps.filter.outputs.studio == 'true'
         id: playwright-install
         background: true
         run: pnpm -C e2e/studio exec playwright install chromium --with-deps --only-shell
-
-      # Authenticate with AWS ECR to avoid rate limiting
-      - name: configure aws credentials
-        if: steps.filter.outputs.studio == 'true' && !github.event.pull_request.head.repo.fork
-        uses: aws-actions/configure-aws-credentials@5fd3084fc36e372ff1fff382a39b10d03659f355 # v2.2.0
-        with:
-          role-to-assume: ${{ secrets.PROD_AWS_ROLE }}
-          aws-region: us-east-1
-      - uses: docker/login-action@af1e73f918a031802d376d3c8bbc3fe56130a9b0 # v4.4.0
-        if: steps.filter.outputs.studio == 'true' && !github.event.pull_request.head.repo.fork
-        with:
-          registry: public.ecr.aws
 
       - name: Pre-start diagnostics
         run: |
@@ -102,7 +76,6 @@ jobs:
           sudo ss -tanp '( sport >= :54320 and sport <= :54329 )' || true
 
       - name: Start supabase
-        if: steps.filter.outputs.studio == 'true'
         id: supabase
         background: true
         run: |
@@ -113,7 +86,6 @@ jobs:
           fi
 
       - name: Build studio
-        if: steps.filter.outputs.studio == 'true'
         # The build runs before `supabase status` can report keys. It only
         # inlines NEXT_PUBLIC_* vars, and the only one derived from status is
         # the API URL, fixed by e2e/studio/supabase/config.toml. So build
@@ -142,7 +114,6 @@ jobs:
           done
 
       - name: Write runtime env
-        if: steps.filter.outputs.studio == 'true'
         run: |
           pnpm exec supabase status --output json --workdir ./e2e/studio > keys.json
           node scripts/generateLocalEnv.js
@@ -150,77 +121,18 @@ jobs:
           diff "$RUNNER_TEMP/build-public-env" <(grep '^NEXT_PUBLIC_' apps/studio/.env.test | sort)
 
       - name: 🚀 Run Playwright tests against local studio build
-        if: steps.filter.outputs.studio == 'true'
         id: playwright
-        run: PWTEST_SHARD_WEIGHTS=62:38 pnpm e2e --shard=${{ matrix.shardIndex }}/${{ matrix.shardTotal }}
+        uses: coldteadotai/boba@v1
+        with:
+          working-directory: e2e/studio
+          turbo: ${{ inputs.turbo }}
 
-      - name: Upload blob report to GitHub Actions Artifacts
-        if: always() && steps.filter.outputs.studio == 'true'
+      - name: Upload Playwright report to GitHub Actions Artifacts
+        if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: blob-report-${{ matrix.shardIndex }}
-          path: e2e/studio/blob-report
-          retention-days: 7
-
-      - name: Fail job if tests failed
-        if: steps.filter.outputs.studio == 'true' && steps.playwright.outcome != 'success'
-        run: |
-          echo "E2E tests failed" >&2
-          exit 1
-
-  merge-reports:
-    name: 'E2E reports'
-    # Merge reports after playwright-tests, even if some shards have failed
-    if: ${{ !cancelled() && needs.test.outputs.tests_ran == 'true' }}
-    needs: [test]
-    runs-on: blacksmith-4vcpu-ubuntu-2404
-    permissions:
-      contents: write
-      pull-requests: write
-    steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
-        with:
-          persist-credentials: false
-      - name: Use Node.js
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        with:
-          node-version-file: '.nvmrc'
-
-      - name: Download blob reports from GitHub Actions Artifacts
-        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v 5.0.0
-        with:
-          path: e2e/studio/blob-report
-          pattern: blob-report-*
-          merge-multiple: true
-
-      - name: Merge Playwright reports
-        run: npx playwright merge-reports --config=e2e/studio/playwright.merge.config.ts -- e2e/studio/blob-report
-
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: playwright-artifacts
           path: |
-            e2e/studio/playwright-report/
+            ${{ runner.temp }}/boba-report
             e2e/studio/test-results/
           retention-days: 7
-
-      - name: Comment Playwright test results on PR
-        if: always() && github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork
-        uses: daun/playwright-report-comment@be9e270edd5ad86038604d3caa84a819a6ff6fed # v3.10.0
-        with:
-          report-file: e2e/studio/test-results/test-results.json
-          comment-title: '🎭 Playwright Test Results'
-
-  merge-results:
-    name: 'E2E results'
-    runs-on: ubuntu-latest
-    permissions: {}
-    needs: [test]
-    if: ${{ !cancelled() && needs.test.outputs.tests_ran == 'true' }}
-    steps:
-      - name: All tests ok
-        if: ${{ !(contains(needs.*.result, 'failure')) }}
-        run: exit 0
-      - name: Some tests failed
-        if: ${{ contains(needs.*.result, 'failure') }}
-        run: exit 1

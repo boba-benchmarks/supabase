@@ -126,6 +126,9 @@ jobs:
         with:
           working-directory: e2e/studio
           turbo: ${{ inputs.turbo }}
+          # DIAGNOSTIC ONLY (not measured): record the Docker state each Boba machine sees.
+          command: 'mkdir -p ../../boba-diag; d=../../boba-diag/$(hostname)-$$.txt; { date -u; hostname; uptime; docker ps -a; docker network ls; curl -sS -m 5 -o /dev/null -w "api %{http_code}\n" http://127.0.0.1:54321 || true; curl -sS -m 5 -o /dev/null -w "db-port %{http_code}\n" http://127.0.0.1:54322 || true; ss -tlnp || true; } > "$d" 2>&1; pnpm exec playwright test'
+          outputs: boba-diag
 
       - name: Upload Playwright report to GitHub Actions Artifacts
         if: always()
@@ -135,4 +138,5 @@ jobs:
           path: |
             ${{ runner.temp }}/boba-report
             e2e/studio/test-results/
+            boba-diag/
           retention-days: 7
